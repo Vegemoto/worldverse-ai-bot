@@ -41,7 +41,7 @@ OPENROUTER_API_KEYS = load_keys(
 )
 
 # 無料枠モデル名（必要に応じてRailwayのVariablesで変更可能）
-GEMINI_FREE_MODEL = os.getenv("GEMINI_FREE_MODEL", "gemini-2.5-flash").strip()
+GEMINI_FREE_MODEL = os.getenv("GEMINI_FREE_MODEL", "gemini-3.5-flash-lite").strip()
 OPENROUTER_FREE_MODEL = os.getenv("OPENROUTER_FREE_MODEL", "openrouter/free").strip()
 
 # ==========================================
@@ -314,60 +314,4 @@ async def start_meeting(ctx: commands.Context, *, topic: str = "ワールドバ�
                 opinion = await ask_ai(dept, prompt)
 
             entries.append({"department": dept, "content": opinion})
-            context_history.append(f"[{dept}] {opinion}")
-            await send_chunked(ctx, f"**【{dept}】**\n{opinion}")
-            await asyncio.sleep(1.0)
-
-        summary_prompt = (
-            f"テーマ「{topic}」についての7部門の意見は以下の通りです。\n\n"
-            + "\n\n".join(f"■{e['department']}\n{e['content']}" for e in entries)
-            + "\n\nこれらを踏まえ、決定事項の叩き台と、次にやるべき最優先アクションを3つ以内で簡潔にまとめてください。"
-        )
-        async with ctx.typing():
-            summary = await ask_ai("企画部門", summary_prompt)
-
-        entries.append({"department": "会議まとめ", "content": summary})
-        bundle_path = save_meeting_bundle(topic, ctx.author.display_name, entries)
-
-        await send_chunked(
-            ctx,
-            f"✅ **定例会議 終了＆議事録保存完了！**\n"
-            f"**【全体まとめ・ネクストアクション】**\n{summary}\n\n"
-            f"（同期用ファイル：`{bundle_path.name}`）",
-        )
-
-
-@bot.command(name="ask")
-async def ask_dept(ctx: commands.Context, dept_name: str, *, question: str):
-    if is_duplicate_burst(ctx.author.id):
-        return
-
-    if dept_name not in DEPARTMENTS:
-        dept_list = " / ".join(DEPARTMENT_ORDER)
-        await ctx.send(f"部門名「{dept_name}」は見つからないよ。次から選んでね：\n{dept_list}")
-        return
-
-    async with ctx.typing():
-        reply = await ask_ai(dept_name, question)
-    await send_chunked(ctx, f"**【{dept_name}】**\n{reply}")
-
-
-@bot.command(name="export_logs")
-async def export_logs(ctx: commands.Context):
-    if is_duplicate_burst(ctx.author.id):
-        return
-
-    files = sorted(SYNC_DIR.glob("meeting_*.json"))
-    if not files:
-        await ctx.send("まだ同期待ちの会議ログファイルはないよ。")
-        return
-
-    latest_files = files[-5:]
-    discord_files = [discord.File(str(p)) for p in latest_files]
-    await ctx.send(f"📦 最新の定例会議ログ（{len(discord_files)}件）を送るね：", files=discord_files)
-
-
-if __name__ == "__main__":
-    if not DISCORD_BOT_TOKEN:
-        raise RuntimeError("環境変数 DISCORD_BOT_TOKEN が設定されていません。")
-    bot.run(DISCORD_BOT_TOKEN)
+            context
