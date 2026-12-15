@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -11,31 +12,37 @@ import httpx
 # ==========================================
 # 1. 環境変数・無料APIキー設定
 # ==========================================
-DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "")
+DISCORD_BOT_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "").strip()
 PORT = int(os.getenv("PORT", "8080"))
 
 SYNC_DIR = Path(os.getenv("SYNC_OUTBOX_DIR", "./sync_outbox"))
 SYNC_DIR.mkdir(parents=True, exist_ok=True)
 
+
+def load_keys(*names: str) -> list[str]:
+    keys: list[str] = []
+    for name in names:
+        val = os.getenv(name, "").strip()
+        if val:
+            keys.append(val)
+    return keys
+
+
 # 無料枠APIキー（Google AI Studio / OpenRouter）
-GEMINI_API_KEYS = [
-    k for k in [
-        os.getenv("GEMINI_API_KEY_1", ""),
-        os.getenv("GEMINI_API_KEY_2", ""),
-        os.getenv("GEMINI_API_KEY_3", ""),
-    ] if k
-]
+GEMINI_API_KEYS = load_keys(
+    "GEMINI_API_KEY_1",
+    "GEMINI_API_KEY_2",
+    "GEMINI_API_KEY_3",
+)
 
-OPENROUTER_API_KEYS = [
-    k for k in [
-        os.getenv("OPENROUTER_API_KEY_1", ""),
-        os.getenv("OPENROUTER_API_KEY_2", ""),
-    ] if k
-]
+OPENROUTER_API_KEYS = load_keys(
+    "OPENROUTER_API_KEY_1",
+    "OPENROUTER_API_KEY_2",
+)
 
-# 無料枠モデル名（必要に応じて環境変数で変更可能）
-GEMINI_FREE_MODEL = os.getenv("GEMINI_FREE_MODEL", "gemini-3.8-flash")
-OPENROUTER_FREE_MODEL = os.getenv("OPENROUTER_FREE_MODEL", "openrouter/free")
+# 無料枠モデル名（必要に応じてRailwayのVariablesで変更可能）
+GEMINI_FREE_MODEL = os.getenv("GEMINI_FREE_MODEL", "gemini-2.5-flash").strip()
+OPENROUTER_FREE_MODEL = os.getenv("OPENROUTER_FREE_MODEL", "openrouter/free").strip()
 
 # ==========================================
 # 2. 7部門の定義（定例会議の進行順）
@@ -101,6 +108,10 @@ DEPARTMENTS = {
 # 3. 無料APIリレー呼び出し（Gemini無料枠 → OpenRouter無料枠）
 # ==========================================
 async def call_gemini_free(system_prompt: str, prompt: str) -> str | None:
+    if not GEMINI_API_KEYS:
+        print("[Gemini] APIキーが未設定です（GEMINI_API_KEY_1 等を確認してください）")
+        return None
+
     url = (
         f"https://generativelanguage.googleapis.com/v1beta/models/"
         f"{GEMINI_FREE_MODEL}:generateContent"
@@ -110,21 +121,35 @@ async def call_gemini_free(system_prompt: str, prompt: str) -> str | None:
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
     }
     async with httpx.AsyncClient(timeout=35.0) as client:
-        for key in GEMINI_API_KEYS:
+        for idx, key in enumerate(GEMINI_API_KEYS, start=1):
             try:
                 res = await client.post(f"{url}?key={key}", json=payload)
                 if res.status_code == 200:
                     data = res.json()
-                    parts = data["candidates"][0]["content"]["parts"]
+                    candidates = data.get("candidates") or []
+                    parts = (
+                        candidates[0]
+                        .get("content", {})
+                        .get("parts", [])
+                        if candidates
+                        else []
+                    )
                     text = "".join(p.get("text", "") for p in parts).strip()
                     if text:
                         return text
-            except Exception:
-                continue
+                    print(f"[Gemini #{idx}] 200応答だがテキストが空でした")
+                else:
+                    print(f"[Gemini #{idx}] HTTP {res.status_code}: {res.text[:250]}")
+            except Exception as e:
+                print(f"[Gemini #{idx}] 例外発生 ({type(e).__name__}): {e}")
     return None
 
 
 async def call_openrouter_free(system_prompt: str, prompt: str) -> str | None:
+    if not OPENROUTER_API_KEYS:
+        print("[OpenRouter] APIキーが未設定です（OPENROUTER_API_KEY_1 等を確認してください）")
+        return None
+
     url = "https://openrouter.ai/api/v1/chat/completions"
     payload = {
         "model": OPENROUTER_FREE_MODEL,
@@ -134,7 +159,7 @@ async def call_openrouter_free(system_prompt: str, prompt: str) -> str | None:
         ],
     }
     async with httpx.AsyncClient(timeout=40.0) as client:
-        for key in OPENROUTER_API_KEYS:
+        for idx, key in enumerate(OPENROUTER_API_KEYS, start=1):
             try:
                 res = await client.post(
                     url,
@@ -146,11 +171,22 @@ async def call_openrouter_free(system_prompt: str, prompt: str) -> str | None:
                 )
                 if res.status_code == 200:
                     data = res.json()
-                    text = data["choices"][0]["message"]["content"].strip()
+                    choices = data.get("choices") or []
+                    text = (
+                        choices[0]
+                        .get("message", {})
+                        .get("content", "")
+                        .strip()
+                        if choices
+                        else ""
+                    )
                     if text:
                         return text
-            except Exception:
-                continue
+                    print(f"[OpenRouter #{idx}] 200応答だがテキストが空でした")
+                else:
+                    print(f"[OpenRouter #{idx}] HTTP {res.status_code}: {res.text[:250]}")
+            except Exception as e:
+                print(f"[OpenRouter #{idx}] 例外発生 ({type(e).__name__}): {e}")
     return None
 
 
@@ -196,19 +232,21 @@ def save_meeting_bundle(topic: str, requester: str, entries: list[dict]) -> Path
 # ==========================================
 async def start_health_server():
     async def handle_health(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-        await reader.read(1024)
-        body = b"OK - Worldverse AI Meeting Bot Running"
-        response = (
-            b"HTTP/1.1 200 OK\r\n"
-            b"Content-Type: text/plain; charset=utf-8\r\n"
-            + f"Content-Length: {len(body)}\r\n".encode()
-            + b"Connection: close\r\n\r\n"
-            + body
-        )
-        writer.write(response)
-        await writer.drain()
-        writer.close()
-        await writer.wait_closed()
+        try:
+            await reader.read(1024)
+            body = b"OK - Worldverse AI Meeting Bot Running"
+            response = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain; charset=utf-8\r\n"
+                + f"Content-Length: {len(body)}\r\n".encode()
+                + b"Connection: close\r\n\r\n"
+                + body
+            )
+            writer.write(response)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
 
     return await asyncio.start_server(handle_health, "0.0.0.0", PORT)
 
@@ -220,6 +258,16 @@ intents = discord.Intents.default()
 intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 meeting_lock = asyncio.Lock()
+last_command_at: dict[int, float] = {}
+
+
+def is_duplicate_burst(user_id: int, cooldown_sec: float = 3.0) -> bool:
+    now = time.monotonic()
+    prev = last_command_at.get(user_id, 0.0)
+    if now - prev < cooldown_sec:
+        return True
+    last_command_at[user_id] = now
+    return False
 
 
 @bot.event
@@ -230,10 +278,17 @@ async def setup_hook():
 @bot.event
 async def on_ready():
     print(f"Cloud AI Meeting Bot 起動完了: {bot.user}")
+    print(
+        f"Loaded keys -> Gemini: {len(GEMINI_API_KEYS)}個 (model={GEMINI_FREE_MODEL}), "
+        f"OpenRouter: {len(OPENROUTER_API_KEYS)}個 (model={OPENROUTER_FREE_MODEL})"
+    )
 
 
 @bot.command(name="meeting")
 async def start_meeting(ctx: commands.Context, *, topic: str = "ワールドバースの次期開発方針"):
+    if is_duplicate_burst(ctx.author.id):
+        return
+
     if meeting_lock.locked():
         await ctx.send("いま別の定例会議が進行中だよ！終わってからもう一度 `!meeting` を打ってね。")
         return
@@ -284,6 +339,9 @@ async def start_meeting(ctx: commands.Context, *, topic: str = "ワールドバ�
 
 @bot.command(name="ask")
 async def ask_dept(ctx: commands.Context, dept_name: str, *, question: str):
+    if is_duplicate_burst(ctx.author.id):
+        return
+
     if dept_name not in DEPARTMENTS:
         dept_list = " / ".join(DEPARTMENT_ORDER)
         await ctx.send(f"部門名「{dept_name}」は見つからないよ。次から選んでね：\n{dept_list}")
@@ -296,6 +354,9 @@ async def ask_dept(ctx: commands.Context, dept_name: str, *, question: str):
 
 @bot.command(name="export_logs")
 async def export_logs(ctx: commands.Context):
+    if is_duplicate_burst(ctx.author.id):
+        return
+
     files = sorted(SYNC_DIR.glob("meeting_*.json"))
     if not files:
         await ctx.send("まだ同期待ちの会議ログファイルはないよ。")
